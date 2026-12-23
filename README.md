@@ -110,7 +110,7 @@ Zone switches are displayed under the Guest Mode device using just the zone name
 
 ### `guest_mode.restore_zone_states`
 
-Switches an active zone off and restores the states saved when it was switched on (same as turning the zone switch off, including WiFi handling).
+Switches an active zone off and restores the states saved when it was switched on (same as turning the zone switch off, including WiFi handling). Users need permission to control the zone's switch.
 
 | Field   | Required | Description               |
 |---------|----------|---------------------------|
@@ -134,7 +134,9 @@ Use the main `Guest Mode` switch to enable or disable every configured zone simu
 - When WiFi is configured, it is always set to the **opposite** of the configured mode when Guest Mode is disabled.
 - Entities that no longer exist at the time a zone is activated are skipped and a warning is logged.
 - Zone IDs are derived from the zone name at creation time. Renaming a zone via Edit updates the display name but only changes the entity ID if you tick **Also update the switch entity ID**.
-- Deleting an active zone restores its saved states first.
+- Deleting an active zone, or removing the integration, restores the saved states first.
+- An entity used by several zones goes back to its original state when the last of those zones is turned off.
+- A lock is never unlocked when states are restored; it is only locked again if it was locked before.
 - Requires Home Assistant 2024.11 or newer.
 
 ## Support

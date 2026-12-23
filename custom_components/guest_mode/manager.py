@@ -8,7 +8,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
@@ -100,6 +100,13 @@ class GuestModeManager:
     def _notify(self) -> None:
         async_dispatcher_send(self.hass, self.signal)
 
+    def _held_original(self, entity_id: str, *, exclude: str) -> dict[str, Any] | None:
+        """Return the original state another active zone saved for an entity."""
+        for zone_id, record in self._records.items():
+            if zone_id != exclude and entity_id in record["entities"]:
+                return record["entities"][entity_id]
+        return None
+
     async def _async_save(self) -> None:
         await self._store.async_save(self._records)
 
@@ -133,11 +140,16 @@ class GuestModeManager:
             cancel()
         self._timers.clear()
 
+    async def async_wait_idle(self) -> None:
+        """Wait until a running activation or restore has finished."""
+        async with self._lock:
+            pass
+
     # ------------------------------------------------------------------
     # Public actions
     # ------------------------------------------------------------------
 
-    async def async_activate_zone(self, zone_id: str) -> None:
+    async def async_activate_zone(self, zone_id: str, context: Context | None = None) -> None:
         async with self._lock:
             zone = self.zones.get(zone_id)
             # Already active: do nothing, otherwise the saved *original* states
@@ -156,8 +168,14 @@ class GuestModeManager:
             saved: dict[str, dict[str, Any]] = {}
             for key in ZONE_LIST_KEYS:
                 for entity_id in valid[key]:
-                    state = self.hass.states.get(entity_id)
-                    if state and entity_id not in saved:
+                    if entity_id in saved:
+                        continue
+                    # Already changed by another active zone: its current state
+                    # is the guest-mode one, so take over the saved original.
+                    if held := self._held_original(entity_id, exclude=zone_id):
+                        saved[entity_id] = held
+                        continue
+                    if state := self.hass.states.get(entity_id):
                         saved[entity_id] = {
                             "state": state.state,
                             "attributes": (
@@ -186,36 +204,46 @@ class GuestModeManager:
                 (CONF_ENTITIES_ON, "homeassistant", "turn_on"),
             ):
                 for entity_id in valid[key]:
-                    await self._call(domain, service, {"entity_id": entity_id})
+                    await self._call(domain, service, {"entity_id": entity_id}, context)
 
             if len(self._records) == 1:
-                await self._apply_wifi(guest_active=True)
+                await self._apply_wifi(guest_active=True, context=context)
 
             self._arm_timer(zone_id)
             self._notify()
 
-    async def async_deactivate_zone(self, zone_id: str) -> None:
+    async def async_deactivate_zone(self, zone_id: str, context: Context | None = None) -> None:
         async with self._lock:
-            record = self._records.pop(zone_id, None)
+            record = self._records.get(zone_id)
             if record is None:
                 return
+
+            # Entities another active zone still uses stay in guest mode; that
+            # zone holds the same original and restores it when it ends.
+            await self._restore(
+                {
+                    entity_id: rec
+                    for entity_id, rec in record["entities"].items()
+                    if self._held_original(entity_id, exclude=zone_id) is None
+                },
+                context,
+            )
+            if len(self._records) == 1:
+                await self._apply_wifi(guest_active=False, context=context)
+
+            # Drop the record last, so an interrupted restore can be repeated.
+            self._records.pop(zone_id)
             self._cancel_timer(zone_id)
             await self._async_save()
             self._notify()
 
-            await self._restore(record["entities"])
-
-            if not self._records:
-                await self._apply_wifi(guest_active=False)
-            self._notify()
-
-    async def async_activate_all(self) -> None:
+    async def async_activate_all(self, context: Context | None = None) -> None:
         for zone_id in list(self.zones):
-            await self.async_activate_zone(zone_id)
+            await self.async_activate_zone(zone_id, context)
 
-    async def async_deactivate_all(self) -> None:
+    async def async_deactivate_all(self, context: Context | None = None) -> None:
         for zone_id in list(self._records):
-            await self.async_deactivate_zone(zone_id)
+            await self.async_deactivate_zone(zone_id, context)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -241,14 +269,31 @@ class GuestModeManager:
                     missing.append(entity_id)
         return valid, missing
 
-    async def _call(self, domain: str, service: str, data: dict[str, Any]) -> None:
-        """Call a service; one failing entity must not abort the whole zone."""
+    async def _call(
+        self, domain: str, service: str, data: dict[str, Any], context: Context | None = None
+    ) -> bool:
+        """Call a service; one failing entity must not abort the whole zone.
+
+        The caller is linked as parent only, like automations do. With their user
+        ID the zone would be applied partly if they may not control every entity.
+        """
         try:
-            await self.hass.services.async_call(domain, service, data, blocking=True)
+            await self.hass.services.async_call(
+                domain,
+                service,
+                data,
+                blocking=True,
+                context=Context(parent_id=context.id) if context else None,
+            )
         except HomeAssistantError as err:
             _LOGGER.warning("Calling %s.%s with %s failed: %s", domain, service, data, err)
+            return False
+        except Exception:
+            _LOGGER.exception("Unexpected error calling %s.%s with %s", domain, service, data)
+            return False
+        return True
 
-    async def _restore(self, saved: dict[str, Any]) -> None:
+    async def _restore(self, saved: dict[str, Any], context: Context | None = None) -> None:
         rich: dict[str, dict[str, Any]] = {}
         for entity_id, rec in saved.items():
             if isinstance(rec, str):
@@ -265,13 +310,19 @@ class GuestModeManager:
                     svc_domain,
                     "turn_on" if state == "on" else "turn_off",
                     {"entity_id": entity_id},
+                    context,
                 )
+            elif domain == "lock" and state != "locked":
+                # Never open a door unattended, e.g. from the auto-off timer.
+                _LOGGER.info("Not restoring '%s' to '%s'", entity_id, state)
             elif self.hass.states.get(entity_id):
                 rich[entity_id] = {**rec.get("attributes", {}), "state": state}
-        if rich:
-            await self._call("scene", "apply", {"entities": rich})
+        if rich and not await self._call("scene", "apply", {"entities": rich}, context):
+            # One bad entity can fail the whole scene: retry them one by one.
+            for entity_id, target in rich.items():
+                await self._call("scene", "apply", {"entities": {entity_id: target}}, context)
 
-    async def _apply_wifi(self, *, guest_active: bool) -> None:
+    async def _apply_wifi(self, *, guest_active: bool, context: Context | None = None) -> None:
         """Set the WiFi entity to the configured state (or its inverse on deactivation)."""
         global_wifi = self.entry.data.get("global_wifi", {})
         wifi_entity = global_wifi.get("entity")
@@ -284,7 +335,10 @@ class GuestModeManager:
         wifi_on_when_guest = global_wifi.get("mode", "off") == "on"
         turn_on = wifi_on_when_guest if guest_active else not wifi_on_when_guest
         await self._call(
-            "homeassistant", "turn_on" if turn_on else "turn_off", {"entity_id": wifi_entity}
+            "homeassistant",
+            "turn_on" if turn_on else "turn_off",
+            {"entity_id": wifi_entity},
+            context,
         )
 
     # --- auto-off timers -------------------------------------------------

@@ -80,10 +80,10 @@ class MainGuestModeSwitch(_GuestModeSwitch):
         }
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._manager.async_activate_all()
+        await self._manager.async_activate_all(self._context)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._manager.async_deactivate_all()
+        await self._manager.async_deactivate_all(self._context)
 
 
 class ZoneGuestModeSwitch(_GuestModeSwitch):
@@ -119,7 +119,7 @@ class ZoneGuestModeSwitch(_GuestModeSwitch):
         }
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._manager.async_activate_zone(self.zone_id)
+        await self._manager.async_activate_zone(self.zone_id, self._context)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._manager.async_deactivate_zone(self.zone_id)
+        await self._manager.async_deactivate_zone(self.zone_id, self._context)

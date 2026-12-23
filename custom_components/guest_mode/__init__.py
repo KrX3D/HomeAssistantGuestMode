@@ -4,9 +4,10 @@ from __future__ import annotations
 import logging
 
 import voluptuous as vol
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import ServiceValidationError, Unauthorized, UnknownUser
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
@@ -24,6 +25,29 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 type GuestModeConfigEntry = ConfigEntry[GuestModeManager]
 
 
+def _saved_states_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
+    return Store(hass, STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}_saved_states")
+
+
+async def _async_check_zone_control(
+    hass: HomeAssistant, call: ServiceCall, entry: ConfigEntry, zone_id: str
+) -> None:
+    """Require the same permission as switching the zone off by its switch."""
+    if call.context.user_id is None:  # automations, scripts, Home Assistant itself
+        return
+    user = await hass.auth.async_get_user(call.context.user_id)
+    if user is None:
+        raise UnknownUser(context=call.context)
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "switch", DOMAIN, f"{DOMAIN}_zone_{zone_id}_{entry.entry_id}"
+    )
+    if user.is_admin or (
+        entity_id and user.permissions.check_entity(entity_id, POLICY_CONTROL)
+    ):
+        return
+    raise Unauthorized(context=call.context, entity_id=entity_id, permission=POLICY_CONTROL)
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register services (once, independent of config entries)."""
 
@@ -33,7 +57,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         for entry in hass.config_entries.async_entries(DOMAIN):
             manager: GuestModeManager | None = getattr(entry, "runtime_data", None)
             if manager is not None and manager.is_active(zone_id):
-                await manager.async_deactivate_zone(zone_id)
+                await _async_check_zone_control(hass, call, entry, zone_id)
+                await manager.async_deactivate_zone(zone_id, call.context)
                 return
         raise ServiceValidationError(
             translation_domain=DOMAIN,
@@ -66,8 +91,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: GuestModeConfigEntry) ->
     """Set up integration from config entry."""
     # Saved pre-guest-mode states are persisted to disk so an active zone is
     # still restored correctly after a Home Assistant restart.
-    store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}_saved_states")
-    manager = GuestModeManager(hass, entry, store)
+    manager = GuestModeManager(hass, entry, _saved_states_store(hass, entry))
     await manager.async_load()
     entry.runtime_data = manager
 
@@ -88,4 +112,17 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 async def async_unload_entry(hass: HomeAssistant, entry: GuestModeConfigEntry) -> bool:
     """Unload config entry."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        # A reload must not read the saved states while a restore still runs.
+        await entry.runtime_data.async_wait_idle()
+    return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Restore zones that are still active, then delete the saved states."""
+    store = _saved_states_store(hass, entry)
+    manager = GuestModeManager(hass, entry, store)
+    await manager.async_load()
+    await manager.async_deactivate_all()
+    await store.async_remove()
