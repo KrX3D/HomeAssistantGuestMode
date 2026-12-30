@@ -34,6 +34,7 @@ When you turn a zone **OFF**:
 
 1. Saved states for that zone are restored.
 2. If global WiFi is configured and this is the **last active zone**, WiFi is set to the opposite mode.
+3. Devices that are unavailable at that moment, or that fail to respond, are restored as soon as they are back (see below).
 
 Turning a zone on while it is already on does nothing, so the saved original states are never overwritten.
 
@@ -137,6 +138,8 @@ Use the main `Guest Mode` switch to enable or disable every configured zone simu
 - Deleting an active zone, or removing the integration, restores the saved states first.
 - An entity used by several zones goes back to its original state when the last of those zones is turned off.
 - A lock is never unlocked when states are restored; it is only locked again if it was locked before.
+- A device that could not be restored when its zone ended is restored when it becomes available again within 24 hours, also after a Home Assistant restart. Devices that are available but failed are retried every 15 minutes. If the device was changed in the meantime, it is left alone. For a device that was offline when the zone ended this is only noticed if it comes back switched the other way (on instead of off, or off instead of on). The WiFi entity is not covered.
+- Removing the integration also drops restores that are still waiting for a device.
 - Requires Home Assistant 2024.11 or newer.
 
 ## Support

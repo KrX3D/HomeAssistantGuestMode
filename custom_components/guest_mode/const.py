@@ -1,5 +1,7 @@
 """Constants for Guest Mode integration."""
 
+from datetime import timedelta
+
 DOMAIN = "guest_mode"
 
 CONF_ZONE_NAME = "zone_name"
@@ -27,3 +29,8 @@ ZONE_LIST_KEYS = (
 SERVICE_RESTORE_ZONE_STATES = "restore_zone_states"
 
 STORAGE_VERSION = 1
+
+# Devices that could not be restored when their zone ended: how long to wait for
+# them, and how often to retry the ones that are reachable but failed.
+PENDING_MAX_AGE = timedelta(hours=24)
+PENDING_RETRY_INTERVAL = timedelta(minutes=15)
