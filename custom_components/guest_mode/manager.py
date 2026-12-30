@@ -8,12 +8,24 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Context,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.helpers.event import (
+    async_track_point_in_utc_time,
+    async_track_state_change_event,
+    async_track_time_interval,
+)
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -27,6 +39,8 @@ from .const import (
     CONF_SCRIPTS_OFF,
     CONF_SCRIPTS_ON,
     DOMAIN,
+    PENDING_MAX_AGE,
+    PENDING_RETRY_INTERVAL,
     ZONE_LIST_KEYS,
 )
 
@@ -37,6 +51,49 @@ _LOGGER = logging.getLogger(__name__)
 # brightness, setpoints, positions etc. come back too.
 SIMPLE_DOMAINS = {"automation", "script", "switch", "input_boolean"}
 
+# States a device can be in after it was turned off.
+OFF_STATES = {"off", "closed", "standby"}
+
+# Attributes somebody sets on purpose. Others (temperatures measured, playback
+# position, ...) change on their own and say nothing about a manual change.
+SETTING_ATTRIBUTES = (
+    "brightness", "color_temp_kelvin", "hs_color", "effect",
+    "temperature", "target_temp_high", "target_temp_low", "operation_mode",
+    "preset_mode", "fan_mode", "swing_mode", "humidity", "mode",
+    "percentage", "oscillating", "direction",
+    "current_position", "current_tilt_position",
+    "volume_level", "is_volume_muted", "source",
+)
+
+
+def _has_value(state: State | None) -> bool:
+    return state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+
+
+def _snapshot(state: State | None) -> dict[str, Any] | None:
+    """Return what to compare later to notice a manual change (JSON-safe)."""
+    if not _has_value(state):
+        return None
+    return {
+        "state": state.state,
+        "attributes": {
+            key: list(value) if isinstance(value, tuple) else value
+            for key in SETTING_ATTRIBUTES
+            if (value := state.attributes.get(key)) is not None
+        },
+    }
+
+
+def _still_in_guest_state(rec: dict[str, Any], state: State) -> bool:
+    """Whether nobody changed the device since its zone ended.
+
+    A device that was offline has no known state from back then; it must at least
+    be on or off the way the zone left it.
+    """
+    if rec["guest"] is not None:
+        return _snapshot(state) == rec["guest"]
+    return (state.state not in OFF_STATES) == rec["guest_on"]
+
 
 def _normalize_records(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Upgrade records saved by older versions (zone -> {entity: "on"})."""
@@ -44,6 +101,9 @@ def _normalize_records(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for zone_id, value in raw.items():
         if isinstance(value, dict) and isinstance(value.get("entities"), dict):
             records[zone_id] = value
+            for entity_id, rec in value["entities"].items():
+                if isinstance(rec, str):
+                    value["entities"][entity_id] = {"state": rec, "attributes": {}}
             continue
         records[zone_id] = {
             "entities": {
@@ -61,18 +121,34 @@ class GuestModeManager:
 
     A zone is "on" exactly when it has a record here. The records are persisted,
     so the on/off state of every zone survives restarts and reloads.
+
+    Entities that could not be restored when their zone ended are kept as
+    "pending" (also persisted) and restored once they are reachable again.
     """
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, store: Store) -> None:
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, store: Store, pending_store: Store
+    ) -> None:
         self.hass = hass
         self.entry = entry
         self._store = store
+        self._pending_store = pending_store
         self._records: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
         self._timers: dict[str, CALLBACK_TYPE] = {}
+        self._pending: dict[str, dict[str, Any]] = {}
+        self._pending_unsubs: list[CALLBACK_TYPE] = []
+        self._started = False
 
     async def async_load(self) -> None:
         self._records = _normalize_records(await self._store.async_load() or {})
+        # An active zone restores its entities itself. Both can only exist after
+        # a crash between the two saves.
+        self._pending = {
+            entity_id: rec
+            for entity_id, rec in (await self._pending_store.async_load() or {}).items()
+            if not any(entity_id in r["entities"] for r in self._records.values())
+        }
 
     # ------------------------------------------------------------------
     # Properties / queries
@@ -119,7 +195,9 @@ class GuestModeManager:
         return async_at_started(self.hass, self._async_started)
 
     async def _async_started(self, hass: HomeAssistant) -> None:
+        self._started = True
         self._cleanup_issues()
+        await self.async_restore_pending()
         # Zones deleted while active: put everything back the way it was.
         for zone_id in [z for z in self._records if z not in self.zones]:
             await self.async_deactivate_zone(zone_id)
@@ -139,6 +217,8 @@ class GuestModeManager:
         for cancel in self._timers.values():
             cancel()
         self._timers.clear()
+        self._started = False
+        self._track_pending()
 
     async def async_wait_idle(self) -> None:
         """Wait until a running activation or restore has finished."""
@@ -175,7 +255,16 @@ class GuestModeManager:
                     if held := self._held_original(entity_id, exclude=zone_id):
                         saved[entity_id] = held
                         continue
-                    if state := self.hass.states.get(entity_id):
+                    state = self.hass.states.get(entity_id)
+                    # Not restored yet since the last zone ended: same here.
+                    if (rec := self._pending.get(entity_id)) and (
+                        not _has_value(state) or _still_in_guest_state(rec, state)
+                    ):
+                        saved[entity_id] = {
+                            "state": rec["state"], "attributes": rec["attributes"]
+                        }
+                        continue
+                    if state:
                         saved[entity_id] = {
                             "state": state.state,
                             "attributes": (
@@ -189,10 +278,19 @@ class GuestModeManager:
             hours = float(zone.get(CONF_AUTO_OFF_HOURS) or 0)
             self._records[zone_id] = {
                 "entities": saved,
+                "turned_on": [
+                    entity_id
+                    for key in (CONF_AUTOMATIONS_ON, CONF_SCRIPTS_ON, CONF_ENTITIES_ON)
+                    for entity_id in valid[key]
+                ],
                 "since": now.isoformat(),
                 "until": (now + timedelta(hours=hours)).isoformat() if hours > 0 else None,
             }
             await self._async_save()
+            if taken_over := self._pending.keys() & saved.keys():
+                for entity_id in taken_over:
+                    del self._pending[entity_id]
+                await self._async_pending_changed()
             self._notify()
 
             for key, domain, service in (
@@ -220,7 +318,7 @@ class GuestModeManager:
 
             # Entities another active zone still uses stay in guest mode; that
             # zone holds the same original and restores it when it ends.
-            await self._restore(
+            unrestored = await self._restore(
                 {
                     entity_id: rec
                     for entity_id, rec in record["entities"].items()
@@ -230,6 +328,10 @@ class GuestModeManager:
             )
             if len(self._records) == 1:
                 await self._apply_wifi(guest_active=False, context=context)
+
+            if unrestored:
+                self._add_pending(record, unrestored)
+                await self._async_pending_changed()
 
             # Drop the record last, so an interrupted restore can be repeated.
             self._records.pop(zone_id)
@@ -293,34 +395,133 @@ class GuestModeManager:
             return False
         return True
 
-    async def _restore(self, saved: dict[str, Any], context: Context | None = None) -> None:
+    async def _restore(
+        self, saved: dict[str, Any], context: Context | None = None
+    ) -> list[str]:
+        """Restore entities; return those that are offline or whose call failed."""
+        unrestored: list[str] = []
         rich: dict[str, dict[str, Any]] = {}
         for entity_id, rec in saved.items():
-            if isinstance(rec, str):
-                rec = {"state": rec, "attributes": {}}
             state = rec["state"]
             if state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                 continue
             domain = entity_id.split(".", 1)[0]
-            if domain in SIMPLE_DOMAINS:
-                if state not in ("on", "off"):
-                    continue
+            if domain in SIMPLE_DOMAINS and state not in ("on", "off"):
+                continue
+            if domain == "lock" and state != "locked":
+                # Never open a door unattended, e.g. from the auto-off timer.
+                _LOGGER.info("Not restoring '%s' to '%s'", entity_id, state)
+                continue
+            current = self.hass.states.get(entity_id)
+            if current is None or current.state == STATE_UNAVAILABLE:
+                # Home Assistant silently ignores service calls for these.
+                unrestored.append(entity_id)
+            elif domain in SIMPLE_DOMAINS:
                 svc_domain = domain if domain in ("automation", "script") else "homeassistant"
-                await self._call(
+                if not await self._call(
                     svc_domain,
                     "turn_on" if state == "on" else "turn_off",
                     {"entity_id": entity_id},
                     context,
-                )
-            elif domain == "lock" and state != "locked":
-                # Never open a door unattended, e.g. from the auto-off timer.
-                _LOGGER.info("Not restoring '%s' to '%s'", entity_id, state)
-            elif self.hass.states.get(entity_id):
+                ):
+                    unrestored.append(entity_id)
+            else:
                 rich[entity_id] = {**rec.get("attributes", {}), "state": state}
         if rich and not await self._call("scene", "apply", {"entities": rich}, context):
             # One bad entity can fail the whole scene: retry them one by one.
             for entity_id, target in rich.items():
-                await self._call("scene", "apply", {"entities": {entity_id: target}}, context)
+                if len(rich) == 1 or not await self._call(
+                    "scene", "apply", {"entities": {entity_id: target}}, context
+                ):
+                    unrestored.append(entity_id)
+        return unrestored
+
+    # --- pending restores ------------------------------------------------
+
+    def _add_pending(self, record: dict[str, Any], entity_ids: list[str]) -> None:
+        """Keep the originals of entities that could not be restored."""
+        _LOGGER.info("Restoring later, once reachable: %s", ", ".join(entity_ids))
+        expires = (dt_util.utcnow() + PENDING_MAX_AGE).isoformat()
+        turned_on = record.get("turned_on")
+        for entity_id in entity_ids:
+            rec = record["entities"][entity_id]
+            self._pending[entity_id] = {
+                "state": rec["state"],
+                "attributes": rec.get("attributes", {}),
+                "expires": expires,
+                "guest": _snapshot(self.hass.states.get(entity_id)),
+                "guest_on": (
+                    entity_id in turned_on
+                    if turned_on is not None
+                    # Saved by an older version: assume the zone changed it.
+                    else rec["state"] in OFF_STATES
+                ),
+            }
+
+    async def async_restore_pending(self, entity_ids: list[str] | None = None) -> None:
+        """Restore pending entities that are back; forget changed and expired ones."""
+        async with self._lock:
+            if not self._pending and entity_ids is None:
+                return
+            now = dt_util.utcnow()
+            due: dict[str, dict[str, Any]] = {}
+            for entity_id in list(self._pending) if entity_ids is None else entity_ids:
+                if (rec := self._pending.get(entity_id)) is None:
+                    continue
+                state = self.hass.states.get(entity_id)
+                if dt_util.parse_datetime(rec["expires"]) <= now:
+                    _LOGGER.warning("'%s' was not back in time and is not restored", entity_id)
+                    del self._pending[entity_id]
+                elif not _has_value(state):
+                    continue
+                elif _still_in_guest_state(rec, state):
+                    due[entity_id] = rec
+                else:
+                    del self._pending[entity_id]
+
+            unrestored = await self._restore(due)
+            for entity_id, rec in due.items():
+                if entity_id not in unrestored:
+                    self._pending.pop(entity_id, None)
+                elif guest := _snapshot(self.hass.states.get(entity_id)):
+                    rec["guest"] = guest
+            await self._async_pending_changed()
+
+    async def _async_pending_changed(self) -> None:
+        await self._pending_store.async_save(self._pending)
+        self._track_pending()
+
+    @callback
+    def _track_pending(self) -> None:
+        """Watch the pending entities, if there are any and the entry is loaded."""
+        while self._pending_unsubs:
+            self._pending_unsubs.pop()()
+        if not self._started or not self._pending:
+            return
+
+        @callback
+        def _state_changed(event: Event[EventStateChangedData]) -> None:
+            entity_id = event.data["entity_id"]
+            state = event.data["new_state"]
+            rec = self._pending.get(entity_id)
+            if rec is None or not _has_value(state):
+                return
+            # Decide now: a change that is undone again still counts as one.
+            if not _still_in_guest_state(rec, state):
+                del self._pending[entity_id]
+            elif _has_value(event.data["old_state"]):
+                return  # Only an unrelated attribute; the timer does the retries.
+            self.hass.async_create_task(self.async_restore_pending([entity_id]))
+
+        async def _retry(_now: datetime) -> None:
+            await self.async_restore_pending()
+
+        self._pending_unsubs = [
+            async_track_state_change_event(self.hass, list(self._pending), _state_changed),
+            async_track_time_interval(
+                self.hass, _retry, PENDING_RETRY_INTERVAL, cancel_on_shutdown=True
+            ),
+        ]
 
     async def _apply_wifi(self, *, guest_active: bool, context: Context | None = None) -> None:
         """Set the WiFi entity to the configured state (or its inverse on deactivation)."""

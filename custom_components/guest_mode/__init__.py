@@ -29,6 +29,10 @@ def _saved_states_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
     return Store(hass, STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}_saved_states")
 
 
+def _pending_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
+    return Store(hass, STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}_pending_restores")
+
+
 async def _async_check_zone_control(
     hass: HomeAssistant, call: ServiceCall, entry: ConfigEntry, zone_id: str
 ) -> None:
@@ -91,7 +95,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: GuestModeConfigEntry) ->
     """Set up integration from config entry."""
     # Saved pre-guest-mode states are persisted to disk so an active zone is
     # still restored correctly after a Home Assistant restart.
-    manager = GuestModeManager(hass, entry, _saved_states_store(hass, entry))
+    manager = GuestModeManager(
+        hass, entry, _saved_states_store(hass, entry), _pending_store(hass, entry)
+    )
     await manager.async_load()
     entry.runtime_data = manager
 
@@ -122,7 +128,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: GuestModeConfigEntry) -
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Restore zones that are still active, then delete the saved states."""
     store = _saved_states_store(hass, entry)
-    manager = GuestModeManager(hass, entry, store)
+    pending_store = _pending_store(hass, entry)
+    manager = GuestModeManager(hass, entry, store, pending_store)
     await manager.async_load()
+    await manager.async_restore_pending()
     await manager.async_deactivate_all()
     await store.async_remove()
+    await pending_store.async_remove()
