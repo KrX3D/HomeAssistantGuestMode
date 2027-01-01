@@ -122,8 +122,8 @@ class GuestModeManager:
     A zone is "on" exactly when it has a record here. The records are persisted,
     so the on/off state of every zone survives restarts and reloads.
 
-    Entities that could not be restored when their zone ended are kept as
-    "pending" (also persisted) and restored once they are reachable again.
+    Entities (including the WiFi) that could not be restored when their zone ended
+    are kept as "pending" (also persisted) and restored once reachable again.
     """
 
     def __init__(
@@ -149,6 +149,8 @@ class GuestModeManager:
             for entity_id, rec in (await self._pending_store.async_load() or {}).items()
             if not any(entity_id in r["entities"] for r in self._records.values())
         }
+        if self._records and self._wifi_entity:
+            self._pending.pop(self._wifi_entity, None)
 
     # ------------------------------------------------------------------
     # Properties / queries
@@ -161,6 +163,10 @@ class GuestModeManager:
     @property
     def zones(self) -> dict[str, dict[str, Any]]:
         return self.entry.data.get("zones", {})
+
+    @property
+    def _wifi_entity(self) -> str | None:
+        return self.entry.data.get("global_wifi", {}).get("entity")
 
     @property
     def active_zone_ids(self) -> list[str]:
@@ -287,8 +293,9 @@ class GuestModeManager:
                 "until": (now + timedelta(hours=hours)).isoformat() if hours > 0 else None,
             }
             await self._async_save()
-            if taken_over := self._pending.keys() & saved.keys():
-                for entity_id in taken_over:
+            # The WiFi is in guest mode again, so it must not be switched back either.
+            if obsolete := self._pending.keys() & {*saved, self._wifi_entity}:
+                for entity_id in obsolete:
                     del self._pending[entity_id]
                 await self._async_pending_changed()
             self._notify()
@@ -305,7 +312,7 @@ class GuestModeManager:
                     await self._call(domain, service, {"entity_id": entity_id}, context)
 
             if len(self._records) == 1:
-                await self._apply_wifi(guest_active=True, context=context)
+                await self._apply_guest_wifi(context)
 
             self._arm_timer(zone_id)
             self._notify()
@@ -326,11 +333,29 @@ class GuestModeManager:
                 },
                 context,
             )
-            if len(self._records) == 1:
-                await self._apply_wifi(guest_active=False, context=context)
+            wifi_entity = self._wifi_entity
+            wifi_failed = False
+            if len(self._records) == 1 and wifi_entity:
+                wifi = {
+                    "state": self._wifi_state(guest_active=False),
+                    "attributes": {},
+                    "on_off_only": True,
+                }
+                wifi_failed = bool(await self._restore({wifi_entity: wifi}, context))
+                # The WiFi setting wins over a zone that lists the same entity.
+                unrestored = [e for e in unrestored if e != wifi_entity]
 
             if unrestored:
                 self._add_pending(record, unrestored)
+            if wifi_failed:
+                self._add_pending(
+                    {
+                        "entities": {wifi_entity: wifi},
+                        "turned_on": [wifi_entity] if wifi["state"] == "off" else [],
+                    },
+                    [wifi_entity],
+                )
+            if unrestored or wifi_failed:
                 await self._async_pending_changed()
 
             # Drop the record last, so an interrupted restore can be repeated.
@@ -416,7 +441,7 @@ class GuestModeManager:
             if current is None or current.state == STATE_UNAVAILABLE:
                 # Home Assistant silently ignores service calls for these.
                 unrestored.append(entity_id)
-            elif domain in SIMPLE_DOMAINS:
+            elif domain in SIMPLE_DOMAINS or rec.get("on_off_only"):
                 svc_domain = domain if domain in ("automation", "script") else "homeassistant"
                 if not await self._call(
                     svc_domain,
@@ -448,6 +473,7 @@ class GuestModeManager:
             self._pending[entity_id] = {
                 "state": rec["state"],
                 "attributes": rec.get("attributes", {}),
+                "on_off_only": rec.get("on_off_only", False),
                 "expires": expires,
                 "guest": _snapshot(self.hass.states.get(entity_id)),
                 "guest_on": (
@@ -523,21 +549,21 @@ class GuestModeManager:
             ),
         ]
 
-    async def _apply_wifi(self, *, guest_active: bool, context: Context | None = None) -> None:
-        """Set the WiFi entity to the configured state (or its inverse on deactivation)."""
-        global_wifi = self.entry.data.get("global_wifi", {})
-        wifi_entity = global_wifi.get("entity")
-        if not wifi_entity:
+    def _wifi_state(self, *, guest_active: bool) -> str:
+        """Return the configured WiFi state, or its inverse without guests."""
+        on_when_guest = self.entry.data["global_wifi"].get("mode", "off") == "on"
+        return "on" if on_when_guest == guest_active else "off"
+
+    async def _apply_guest_wifi(self, context: Context | None = None) -> None:
+        """Set the WiFi entity to its state for guest mode."""
+        if not (wifi_entity := self._wifi_entity):
             return
         if not self.hass.states.get(wifi_entity):
             _LOGGER.warning("Configured WiFi entity '%s' no longer exists", wifi_entity)
             return
-
-        wifi_on_when_guest = global_wifi.get("mode", "off") == "on"
-        turn_on = wifi_on_when_guest if guest_active else not wifi_on_when_guest
         await self._call(
             "homeassistant",
-            "turn_on" if turn_on else "turn_off",
+            f"turn_{self._wifi_state(guest_active=True)}",
             {"entity_id": wifi_entity},
             context,
         )
